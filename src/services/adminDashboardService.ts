@@ -83,6 +83,18 @@ export interface AdminOverview {
 }
 
 /** GET /admin/signups-by-channel — counts only, no names or emails. */
+export interface AdminDesignPartner {
+  uid: string;
+  name: string;
+  since: string;
+  /** Signed up through a design partner link (otherwise marked by staff). */
+  inChannel: boolean;
+  consent: boolean;
+  consentAt: string | null;
+  nextReminder: { slot: string; due: string } | null;
+  lastReminder: { slot: string; outcome: 'sent' | 'refused' | 'failed' | 'skipped'; at: string; reason?: string } | null;
+}
+
 export interface AdminSignupReport {
   generatedAt: string;
   weeks: number;
@@ -337,6 +349,22 @@ class AdminDashboardService {
 
   async signupsByChannel(weeks = 12): Promise<AdminSignupReport> {
     const res = await apiService.get<AdminSignupReport>(`/admin/signups-by-channel?weeks=${encodeURIComponent(String(weeks))}`);
+    return unwrap(res);
+  }
+
+  async designPartners(): Promise<AdminDesignPartner[]> {
+    const res = await apiService.get<{ partners: AdminDesignPartner[] }>('/admin/design-partners');
+    return unwrap<{ partners: AdminDesignPartner[] }>(res).partners || [];
+  }
+
+  async updateDesignPartner(
+    userId: string,
+    patch: { designPartner?: boolean; feedbackReminderConsent?: boolean },
+  ): Promise<{ success: boolean }> {
+    const res = await apiService.post<{ success: boolean }>(
+      `/admin/design-partners/${encodeURIComponent(userId)}`,
+      patch,
+    );
     return unwrap(res);
   }
 

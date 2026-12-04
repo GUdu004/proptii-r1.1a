@@ -41,7 +41,7 @@ function escapeHtml(value: unknown): string {
 }
 
 /** Viewing notices are not referencing applications. Build a short HTML body when the caller did not. */
-function viewingNoticeHtml(emailContent: EmailContent): string {
+export function viewingNoticeHtml(emailContent: EmailContent): string {
   const form = emailContent.formData || {};
   const property = form.property || {};
   const viewing = form.viewing || {};
@@ -49,20 +49,29 @@ function viewingNoticeHtml(emailContent: EmailContent): string {
   const manager = form.manager || {};
   const address = [property.street, property.town, property.city, property.postcode].filter(Boolean).join(', ');
   const message = viewing.rescheduleMessage || viewing.cancelMessage || '';
-  const fromName = user.name || manager.name || '';
+  // A notice sent to the tenant comes from the landlord or agent, not from the
+  // tenant themself.
+  const norm = (v: unknown) => String(v || '').trim().toLowerCase();
+  const toTenant = Boolean(norm(user.email)) && norm(user.email) === norm(emailContent.to);
+  const fromName = toTenant ? (manager.name || '') : (user.name || manager.name || '');
+  const fromEmail = toTenant ? manager.email : user.email;
+  // Tenant emails carry a link the tenant can act on without an account.
+  const inviteUrl = typeof form.inviteUrl === 'string' && form.inviteUrl.startsWith('http') ? form.inviteUrl : '';
   return renderProptiiEmail({
     title: emailContent.subject || 'Viewing update',
-    buttonLabel: 'Open Proptii',
+    buttonLabel: inviteUrl ? 'Confirm, reschedule or cancel' : 'Open Proptii',
     buttonHref:
+      inviteUrl ||
       (import.meta as any)?.env?.VITE_APP_URL ||
       (typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'https://proptii.co'),
     bodyHtml: `
+      ${inviteUrl ? '<p>Use the button below to confirm you can make it, ask for a different time, or cancel. No account is needed.</p>' : ''}
       <div class="details">
         <p><strong>Property:</strong> ${escapeHtml(address || 'Property viewing')}</p>
         ${viewing.date ? `<p><strong>Date:</strong> ${escapeHtml(viewing.date)}</p>` : ''}
         ${viewing.time ? `<p><strong>Time:</strong> ${escapeHtml(viewing.time)}</p>` : ''}
         ${viewing.preference ? `<p><strong>Type:</strong> ${escapeHtml(viewing.preference)}</p>` : ''}
-        ${fromName ? `<p><strong>From:</strong> ${escapeHtml(fromName)}${user.email ? ` (${escapeHtml(user.email)})` : ''}</p>` : ''}
+        ${fromName ? `<p><strong>From:</strong> ${escapeHtml(fromName)}${fromEmail ? ` (${escapeHtml(fromEmail)})` : ''}</p>` : ''}
         ${message ? `<p><strong>Message:</strong> ${escapeHtml(message)}</p>` : ''}
       </div>
     `,

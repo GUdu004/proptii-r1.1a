@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { CommunicationController } from '../../controllers/communication.controller';
 import { GuestEnquiryController } from '../../controllers/guest-enquiry.controller';
 import { ViewingRequestController } from '../../controllers/viewing-request.controller';
+import { ViewingInviteController } from '../../controllers/viewing-invite.controller';
 import { EmailController } from '../../controllers/email.controller';
 import { AlertsController } from '../../controllers/alerts.controller';
 
@@ -18,6 +19,7 @@ import { AuthModule } from '../auth/auth.module';
     CommunicationController,
     GuestEnquiryController,
     ViewingRequestController,
+    ViewingInviteController,
     EmailController,
     AlertsController,
   ],

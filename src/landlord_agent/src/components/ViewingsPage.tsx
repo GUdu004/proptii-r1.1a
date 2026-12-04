@@ -978,10 +978,12 @@ const ViewingsPage: React.FC<ViewingsPageProps> = ({
       }
 
       if (scheduleForm.tenantEmail) {
+        const inviteUrl = await viewingService.createTenantInviteLink(selectedRequest.id);
         const emailResult = await emailService.sendEmail({
           to: scheduleForm.tenantEmail,
           subject: `Viewing Scheduled - ${selectedRequest.property.street}`,
           formData: {
+            inviteUrl,
             property: selectedRequest.property,
             viewing: viewingDetails,
             manager: {
@@ -1050,10 +1052,12 @@ const ViewingsPage: React.FC<ViewingsPageProps> = ({
       const tenantEmail = viewing.viewingDetails?.userDetails?.email;
       if (tenantEmail) {
         try {
+          const inviteUrl = await viewingService.createTenantInviteLink(viewing.id);
           const emailResult = await emailService.sendEmail({
             to: tenantEmail,
             subject: `Viewing Confirmed - ${viewing.property.street}`,
             formData: {
+              inviteUrl,
               property: viewing.property,
               viewing: viewing.viewingDetails,
               manager: {
@@ -1223,13 +1227,14 @@ const ViewingsPage: React.FC<ViewingsPageProps> = ({
           let emailSent = false;
           let emailErrorMsg = '';
           try {
+            const inviteUrl = await viewingService.createTenantInviteLink(saveResult.bookingId);
             const emailResult = await emailService.sendEmail({
               to: applicantEmail,
               subject: `Your viewing is scheduled - ${address}`,
               html: renderProptiiEmail({
                 title: 'Your viewing is scheduled',
-                buttonLabel: 'View My Viewings on Proptii',
-                buttonHref: `${(import.meta as any)?.env?.VITE_APP_URL || (typeof window !== 'undefined' && window.location.origin ? window.location.origin : 'https://proptii.co')}/dashboard/viewings`,
+                buttonLabel: inviteUrl ? 'Confirm, reschedule or cancel' : 'View My Viewings on Proptii',
+                buttonHref: inviteUrl || `${(import.meta as any)?.env?.VITE_APP_URL || (typeof window !== 'undefined' && window.location.origin ? window.location.origin : 'https://proptii.co')}/dashboard/viewings`,
                 bodyHtml: `
                   <p>Hi ${safe(requestForm.tenantName || 'there')},</p>
                   <p>${safe(managerName || 'Your landlord')} has scheduled a property viewing for you.</p>
@@ -1238,7 +1243,9 @@ const ViewingsPage: React.FC<ViewingsPageProps> = ({
                     <p><strong>When:</strong> ${safe(when)}</p>
                     <p><strong>Type:</strong> ${safe(requestForm.preference)}</p>
                   </div>
-                  <p>Sign in to Proptii to see it under Viewings.</p>
+                  <p>${inviteUrl
+                    ? 'Use the button below to confirm you can make it, ask for a different time, or cancel. No account is needed.'
+                    : 'Sign in to Proptii to see it under Viewings.'}</p>
                 `,
               }),
               formData: {
@@ -1326,10 +1333,12 @@ const ViewingsPage: React.FC<ViewingsPageProps> = ({
 
       const tenantEmail = selectedViewing.viewingDetails?.userDetails?.email;
       if (tenantEmail) {
+        const inviteUrl = await viewingService.createTenantInviteLink(selectedViewing.id);
         const emailResult = await emailService.sendEmail({
           to: tenantEmail,
           subject: `Viewing Rescheduled - ${selectedViewing.property.street}`,
           formData: {
+            inviteUrl,
             property: selectedViewing.property,
             viewing: {
               ...updatedDetails,
@@ -3062,6 +3071,30 @@ const ViewingsPage: React.FC<ViewingsPageProps> = ({
                   </div>
                 </div>
               </div>
+
+              {(() => {
+                // Set when the tenant answers from the link in their viewing email.
+                const reply = (selectedViewing as any).tenantResponse as string | undefined;
+                const ask = (selectedViewing as any).rescheduleRequest as
+                  | { date?: string; time?: string; message?: string }
+                  | undefined;
+                if (!reply) return null;
+                const text =
+                  reply === 'attending'
+                    ? 'Confirmed they will attend'
+                    : reply === 'cancelled'
+                      ? 'Cancelled the viewing'
+                      : reply === 'reschedule_requested' && ask?.date
+                        ? `Asked to move it to ${formatLongDate(ask.date)} at ${formatTime(ask.time || '')}`
+                        : 'Asked for a different time';
+                return (
+                  <div className="ll-vw-field">
+                    <span>Tenant reply</span>
+                    <strong>{text}</strong>
+                    {ask?.message && reply === 'reschedule_requested' && <p>“{ask.message}”</p>}
+                  </div>
+                );
+              })()}
 
               <div className="ll-vw-field">
                 <span>Assigned Lettings Agent</span>

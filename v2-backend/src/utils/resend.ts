@@ -5,6 +5,8 @@ export interface ResendEmailPayload {
   to: string | string[];
   subject: string;
   html: string;
+  /** Where replies go. The sender is a no-reply address. */
+  replyTo?: string;
   attachments?: Array<{
     filename: string;
     content: string; // base64
@@ -36,6 +38,7 @@ export async function sendEmail(payload: ResendEmailPayload): Promise<string> {
     to: Array.isArray(payload.to) ? payload.to : [payload.to],
     subject: payload.subject,
     html: applyProptiiEmailLayout(payload.html),
+    ...(payload.replyTo ? { reply_to: payload.replyTo } : {}),
     ...(payload.attachments?.length ? { attachments: payload.attachments } : {}),
   });
 

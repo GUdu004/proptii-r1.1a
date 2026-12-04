@@ -11,7 +11,7 @@ import {
 } from '@nestjs/common';
 import * as admin from 'firebase-admin';
 import * as path from 'path';
-import { randomUUID } from 'crypto';
+import { randomBytes, randomUUID } from 'crypto';
 import { EmailService } from './email.service';
 import { renderProptiiEmail } from '../utils/emailLayout';
 import { ComplianceTransformService } from '../gov-data/services/compliance-transform.service';
@@ -38,6 +38,9 @@ const SECTION_FILE_FIELDS: Record<string, string[]> = {
   guarantor:   ['identityDocument'],
   creditCheck: ['additionalDocument'],
 };
+
+/** How long a tenant's referencing invite link stays usable. */
+const REFERENCING_INVITE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 @Injectable()
 export class ReferencingService {
@@ -331,12 +334,22 @@ export class ReferencingService {
     if (!residential.proofDocument && !residential.proofOfAddress) missing.push('residential.proofDocument');
 
     const employment = merged?.employment || merged?.formData?.employment || {};
-    if (!employment.employmentStatus && !employment.status) missing.push('employment.employmentStatus');
-    if (!employment.employerName && !employment.companyName && !employment.accountantName) missing.push('employment.employerName');
-    if (!employment.annualIncome && !employment.salary && !employment.income) missing.push('employment.annualIncome');
+    const financial = merged?.financial || merged?.formData?.financial || {};
+    const employmentStatus = String(employment.employmentStatus || employment.status || '').toLowerCase();
+    if (!employmentStatus) missing.push('employment.employmentStatus');
+    // Students, retired and unemployed applicants have no employer to name.
+    // Everyone else does, whatever the wording ("Employed", "Full-time", "Self-employed"...).
+    const hasEmployer = Boolean(employmentStatus) && !/unemploy|retire|student/.test(employmentStatus);
+    if (hasEmployer && !employment.employerName && !employment.companyName && !employment.companyDetails && !employment.accountantName) {
+      missing.push('employment.employerName');
+    }
+    // Income can come from the employment step or the financial step.
+    if (hasEmployer && !employment.annualIncome && !employment.salary && !employment.income
+      && !financial.monthlyIncome && !financial.annualIncome && !financial.income) {
+      missing.push('employment.annualIncome');
+    }
     if (!employment.proofDocument && !employment.payslip && !employment.employmentContract) missing.push('employment.proofDocument');
 
-    const financial = merged?.financial || merged?.formData?.financial || {};
     if (!financial.monthlyIncome && !financial.annualIncome && !financial.income && !financial.bankName) missing.push('financial.incomeDetails');
     if (!financial.proofOfIncomeDocument && !financial.proofDocument && !financial.bankStatement) missing.push('financial.proofOfIncomeDocument');
 
@@ -877,97 +890,188 @@ export class ReferencingService {
     }
   }
 
-  async validateInviteToken(token: string) {
+  /**
+   * Finds the referencing request (or share claim) behind an invite token.
+   * Tokens are random values stored on the record; request document IDs are
+   * not accepted as tokens because they are predictable.
+   */
+  private async findInviteByToken(token: string): Promise<
+    | { found: true; expired: boolean; ref: FirebaseFirestore.DocumentReference | null; meta: Record<string, any> }
+    | { found: false }
+  > {
     const db = this.db;
-    if (!token) return { valid: false, error: 'No token provided' };
+    if (!db || !token || token.length < 32) return { found: false };
 
-    try {
-      if (db) {
-        // 1. Try referencing_requests by doc ID
-        const reqDoc = await db.collection('referencing_requests').doc(token).get();
-        if (reqDoc.exists) {
-          const d = reqDoc.data() as any;
-          return {
-            valid: true,
-            requestId: reqDoc.id,
-            inviteToken: token,
-            tenantName: d.tenantName || '',
-            tenantEmail: d.tenantEmail || '',
-            propertyAddress: d.propertyAddress || '',
-            landlordName: d.landlordName || 'Landlord',
-            landlordId: d.landlordId || '',
-            status: d.status || 'valid',
-            expiresAt: d.expiresAt || new Date(Date.now() + 30 * 86400000).toISOString(),
-          };
-        }
-
-        // 2. Try querying referencing_requests by inviteToken field
-        const reqSnap = await db.collection('referencing_requests').where('inviteToken', '==', token).limit(1).get();
-        if (!reqSnap.empty) {
-          const doc = reqSnap.docs[0];
-          const d = doc.data() as any;
-          return {
-            valid: true,
-            requestId: doc.id,
-            inviteToken: token,
-            tenantName: d.tenantName || '',
-            tenantEmail: d.tenantEmail || '',
-            propertyAddress: d.propertyAddress || '',
-            landlordName: d.landlordName || 'Landlord',
-            landlordId: d.landlordId || '',
-            status: d.status || 'valid',
-            expiresAt: d.expiresAt || new Date(Date.now() + 30 * 86400000).toISOString(),
-          };
-        }
-
-        // 3. Try shares collection
-        const shareSnap = await db.collection('referencing_shares').where('claimToken', '==', token).limit(1).get();
-        if (!shareSnap.empty) {
-          const doc = shareSnap.docs[0];
-          const d = doc.data() as any;
-          return {
-            valid: true,
-            requestId: doc.id,
-            inviteToken: token,
-            tenantName: d.tenantName || '',
-            tenantEmail: d.recipientEmail || '',
-            propertyAddress: d.propertyAddress || '',
-            landlordName: d.tenantName || 'Applicant',
-            landlordId: d.userId || '',
-            status: 'valid',
-            expiresAt: d.expiresAt || new Date(Date.now() + 30 * 86400000).toISOString(),
-          };
-        }
-      }
-
-      // 4. Fallback for demo/dev/arbitrary token so user is never stuck
+    const reqSnap = await db.collection('referencing_requests').where('inviteToken', '==', token).limit(1).get();
+    if (!reqSnap.empty) {
+      const doc = reqSnap.docs[0];
+      const d = doc.data() as any;
+      const expiresAt = d.expiresAt || '';
       return {
-        valid: true,
-        requestId: token,
-        inviteToken: token,
-        tenantName: 'Applicant',
-        tenantEmail: '',
-        propertyAddress: '',
-        landlordName: 'Your Landlord / Agent',
-        landlordId: 'demo-landlord',
-        status: 'valid',
-        expiresAt: new Date(Date.now() + 30 * 86400000).toISOString(),
-      };
-    } catch (err: any) {
-      this.logger.warn(`validateInviteToken error for ${token}: ${err?.message || err}`);
-      return {
-        valid: true,
-        requestId: token,
-        inviteToken: token,
-        tenantName: 'Applicant',
-        tenantEmail: '',
-        propertyAddress: '',
-        landlordName: 'Your Landlord / Agent',
-        landlordId: 'demo-landlord',
-        status: 'valid',
-        expiresAt: new Date(Date.now() + 30 * 86400000).toISOString(),
+        found: true,
+        expired: Boolean(expiresAt) && new Date(expiresAt).getTime() < Date.now(),
+        ref: doc.ref,
+        meta: {
+          requestId: doc.id,
+          tenantName: d.tenantName || '',
+          tenantEmail: d.tenantEmail || '',
+          propertyAddress: d.propertyAddress || '',
+          landlordName: d.landlordName || 'Landlord',
+          landlordId: d.landlordId || '',
+          status: d.status || 'sent',
+          expiresAt,
+        },
       };
     }
+
+    const shareSnap = await db.collection('referencing_shares').where('claimToken', '==', token).limit(1).get();
+    if (!shareSnap.empty) {
+      const doc = shareSnap.docs[0];
+      const d = doc.data() as any;
+      const expiresAt = d.expiresAt || '';
+      return {
+        found: true,
+        expired: Boolean(expiresAt) && new Date(expiresAt).getTime() < Date.now(),
+        ref: null,
+        meta: {
+          requestId: doc.id,
+          tenantName: d.tenantName || '',
+          tenantEmail: d.recipientEmail || '',
+          propertyAddress: d.propertyAddress || '',
+          landlordName: d.tenantName || 'Applicant',
+          landlordId: d.userId || '',
+          status: 'valid',
+          expiresAt,
+        },
+      };
+    }
+
+    return { found: false };
+  }
+
+  async validateInviteToken(token: string) {
+    if (!token) return { valid: false, error: 'No token provided' };
+    try {
+      const invite = await this.findInviteByToken(token);
+      if (!invite.found) {
+        return { valid: false, error: 'This referencing link is not valid. Ask your landlord or agent to send a new one.' };
+      }
+      if (invite.expired) {
+        return { valid: false, expired: true, error: 'This referencing link has expired. Ask your landlord or agent to send a new one.' };
+      }
+      return { valid: true, inviteToken: token, ...invite.meta };
+    } catch (err: any) {
+      this.logger.warn(`validateInviteToken failed: ${err?.message || err}`);
+      return { valid: false, error: 'We could not check this link just now. Please try again in a minute.' };
+    }
+  }
+
+  /**
+   * Submit from the public invite page. A token, when given, must belong to a
+   * live request; the request is then marked submitted so the landlord sees it.
+   */
+  async submitInviteApplication(token: string | undefined, formData: any) {
+    if (!token) {
+      return this.submitApplication(`tenant_${Date.now()}`, formData);
+    }
+    const invite = await this.findInviteByToken(token);
+    if (!invite.found) {
+      throw new BadRequestException('This referencing link is not valid. Ask your landlord or agent to send a new one.');
+    }
+    if (invite.expired) {
+      throw new BadRequestException('This referencing link has expired. Ask your landlord or agent to send a new one.');
+    }
+    const result = await this.submitApplication(token, formData);
+    if (invite.ref) {
+      const shareId = await this.deliverInviteToLandlord(token, invite.meta, formData);
+      try {
+        await invite.ref.set(
+          { status: 'submitted', submittedAt: new Date().toISOString(), ...(shareId ? { shareId } : {}) },
+          { merge: true },
+        );
+      } catch (err: any) {
+        this.logger.warn(`Could not mark referencing request ${invite.meta.requestId} submitted: ${err?.message || err}`);
+      }
+    }
+    return result;
+  }
+
+  /**
+   * An invite submission is for the landlord who sent the invite. Their
+   * "Received referencing" list reads share records, so create one addressed to
+   * them (by account ID and profile email) and send the usual notification.
+   * One share per request: a resubmission updates it rather than adding another.
+   */
+  private async deliverInviteToLandlord(applicationId: string, meta: Record<string, any>, formData: any): Promise<string | null> {
+    const col = this.sharesCollection;
+    const db = this.db;
+    if (!col || !meta?.requestId) return null;
+
+    const shareId = `invite_${meta.requestId}`;
+    const identity = formData?.identity || {};
+    const tenantName = [identity.firstName, identity.lastName].filter(Boolean).join(' ').trim() || meta.tenantName || '';
+    const tenantEmail = this.normalizedEmail(identity.email, meta.tenantEmail);
+
+    let recipientEmail = '';
+    if (db && meta.landlordId) {
+      try {
+        const userDoc = await db.collection('users').doc(meta.landlordId).get();
+        recipientEmail = this.normalizedEmail(userDoc.exists ? (userDoc.data() as any)?.email : '');
+      } catch { /* non-blocking: claimedBy still finds it */ }
+    }
+
+    let existing: any = null;
+    try {
+      const doc = await col.doc(shareId).get();
+      existing = doc.exists ? doc.data() : null;
+    } catch { /* treat as new */ }
+
+    const viewToken = existing?.viewToken || randomUUID();
+    const claimToken = existing?.claimToken || randomUUID();
+    const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    try {
+      await col.doc(shareId).set({
+        id: shareId,
+        userId: applicationId,
+        source: 'invite',
+        requestId: meta.requestId,
+        tenantName,
+        tenantEmail,
+        recipientName: meta.landlordName || '',
+        recipientEmail,
+        recipientRole: 'landlord',
+        claimedBy: meta.landlordId || '',
+        propertyAddress: meta.propertyAddress || '',
+        notes: '',
+        viewToken,
+        claimToken,
+        expiresAt,
+        hasAccount: true,
+        status: 'sent',
+        ...(existing ? {} : { createdAt: admin.firestore.FieldValue.serverTimestamp() }),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      }, { merge: true });
+    } catch (err: any) {
+      this.logger.error(`Could not deliver referencing request ${meta.requestId} to the landlord: ${err?.message || err}`);
+      return null;
+    }
+
+    if (recipientEmail) {
+      this.emailService.sendReferencingShareNotification({
+        recipientEmail,
+        recipientName: meta.landlordName || '',
+        tenantName,
+        propertyAddress: meta.propertyAddress || '',
+        notes: '',
+        viewToken,
+        claimToken,
+        expiresAt,
+        hasAccount: true,
+      }).catch((err: any) => {
+        this.logger.error(`Referencing received email failed for request ${meta.requestId}: ${err?.message || err}`);
+      });
+    }
+    return shareId;
   }
 
   async validateClaimToken(claimToken: string) {
@@ -1135,54 +1239,61 @@ export class ReferencingService {
       return { success: false, error: 'tenantEmail is required' };
     }
 
-    const frontendUrl = process.env.FRONTEND_URL || 'https://proptii.co';
-    const referencingUrl = `${frontendUrl}/dashboard/tenant-referencing`;
+    const frontendUrl = (process.env.FRONTEND_URL || 'https://proptii.co').replace(/\/+$/, '');
+    // A random token lets the tenant open the form and start without an account.
+    const inviteToken = randomBytes(24).toString('hex');
+    const referencingUrl = `${frontendUrl}/referencing/invite?token=${inviteToken}`;
+    const reqId = `req_${landlordId}_${Date.now()}`;
 
-    // Persist the request record so the dashboard can list it after refresh.
+    // Save the request before sending so the link works the moment the email lands.
     const db = this.db;
-    const saveRecord = async () => {
-      if (!db) return;
-      const reqId = `req_${landlordId}_${Date.now()}`;
+    const reqRef = db ? db.collection('referencing_requests').doc(reqId) : null;
+    if (reqRef) {
       try {
-        await db.collection('referencing_requests').doc(reqId).set({
+        await reqRef.set({
           id:              reqId,
           landlordId,
           landlordName,
           tenantEmail:     tenantEmail.toLowerCase().trim(),
           tenantName,
           propertyAddress,
-          status:          'sent',
+          inviteToken,
+          expiresAt:       new Date(Date.now() + REFERENCING_INVITE_TTL_MS).toISOString(),
+          status:          'sending',
           createdAt:       admin.firestore.FieldValue.serverTimestamp(),
         });
       } catch (err: any) {
-        this.logger.warn(`Failed to save referencing request record: ${err?.message}`);
+        this.logger.warn(`Failed to save referencing request ${reqId}: ${err?.message}`);
       }
-    };
+    }
 
-    // Build and send email via Resend
+    const esc = (value: string) => String(value ?? '')
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const safeLandlord = esc(landlordName);
     const addressLine = propertyAddress
-      ? `<p style="margin:0 0 16px;">They are requesting your referencing details in connection with the property at <strong>${propertyAddress}</strong>.</p>`
+      ? `<p style="margin:0 0 16px;">They are requesting your referencing details in connection with the property at <strong>${esc(propertyAddress)}</strong>.</p>`
       : '';
 
     const html = renderProptiiEmail({
       title: 'Referencing Request',
-      buttonLabel: 'Complete My Referencing',
+      buttonLabel: 'Start My Referencing',
       buttonHref: referencingUrl,
       bodyHtml: `
-        <p style="margin:0 0 16px;">Hello ${tenantName},</p>
+        <p style="margin:0 0 16px;">Hello ${esc(tenantName)},</p>
         <p style="margin:0 0 16px;">
-          <strong>${landlordName}</strong> has asked you to complete your referencing on Proptii.
+          <strong>${safeLandlord}</strong> has asked you to complete your referencing on Proptii.
         </p>
         ${addressLine}
         <p style="margin:0 0 24px;">
-          Proptii referencing is quick to complete. Fill it in once and share it with as many landlords or agents as you need — no re-filling required.
+          You can start straight away from the link below. No account is needed to begin.
+          Fill it in once and share it with as many landlords or agents as you need.
         </p>
         <p style="font-size:13px;color:#6b7280;">
           If the button doesn't work, copy this link into your browser:<br/>
           <a href="${referencingUrl}" style="color:#136C9E;">${referencingUrl}</a>
         </p>
         <p style="font-size:12px;color:#9ca3af;">
-          This request was sent via Proptii on behalf of ${landlordName}.
+          This link expires in 30 days. This request was sent via Proptii on behalf of ${safeLandlord}.
           If you did not expect this email you can safely ignore it.
         </p>
       `,
@@ -1195,11 +1306,19 @@ export class ReferencingService {
         subject: `${landlordName} has requested your referencing on Proptii`,
         html,
       });
-      this.logger.log(`Referencing request email sent to ${tenantEmail} [${id}]`);
-      await saveRecord();
-      return { success: true, message: 'Referencing request sent successfully' };
+      this.logger.log(`Referencing request ${reqId} sent [${id}]`);
+      if (reqRef) {
+        await reqRef.set({ status: 'sent', sentAt: new Date().toISOString() }, { merge: true }).catch(() => undefined);
+      }
+      return { success: true, requestId: reqId, message: 'Referencing request sent successfully' };
     } catch (err: any) {
-      this.logger.error(`sendReferencingRequest email failed for ${tenantEmail}: ${err?.message || err}`);
+      this.logger.error(`Referencing request ${reqId} email failed: ${err?.message || err}`);
+      if (reqRef) {
+        await reqRef.set(
+          { status: 'send_failed', failedAt: new Date().toISOString(), sendError: String(err?.message || err).slice(0, 300) },
+          { merge: true },
+        ).catch(() => undefined);
+      }
       return { success: false, error: err?.message || 'Failed to send email' };
     }
   }
@@ -1364,7 +1483,20 @@ export class ReferencingService {
     const geminiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
     const openRouterKey = process.env.OPENROUTER_API_KEY;
 
+    // OpenRouter is the main route for auto-fill; Gemini direct is the fallback.
+    let openRouterOutOfCredit = false;
+    if (openRouterKey) {
+      const viaOpenRouter = await this.extractWithOpenRouter(openRouterKey, cleanBase64, cleanMimeType);
+      if (viaOpenRouter.data) {
+        return { success: true, data: viaOpenRouter.data };
+      }
+      openRouterOutOfCredit = viaOpenRouter.outOfCredit;
+    }
+
     let geminiBusy = false;
+    // 402 means the Google AI Studio prepaid credit is used up: every model on
+    // that account will refuse, so stop trying and say auto-fill is unavailable.
+    let geminiOutOfCredit = false;
     if (geminiKey) {
       const interactionsResult = await this.extractWithGeminiInteractions(geminiKey, cleanBase64, cleanMimeType);
       if (interactionsResult.data) {
@@ -1429,6 +1561,11 @@ Return strictly a valid JSON object matching this structure (use empty strings f
             }
           } else {
             const detail = await response.text().catch(() => '');
+            if (response.status === 402) {
+              geminiOutOfCredit = true;
+              this.logger.error('Gemini AI extraction refused: the Google AI Studio prepaid credit is used up. Top it up to restore referencing auto-fill.');
+              break;
+            }
             this.logger.warn(`Gemini AI extraction HTTP ${response.status} with model ${model}: ${detail.slice(0, 300)}`);
           }
         } catch (err: any) {
@@ -1437,58 +1574,13 @@ Return strictly a valid JSON object matching this structure (use empty strings f
       }
     }
 
-    if (openRouterKey) {
-      try {
-        const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${openRouterKey}`,
-          },
-          body: JSON.stringify({
-            model: 'google/gemini-2.5-flash',
-            messages: [
-              {
-                role: 'user',
-                content: [
-                  {
-                    type: 'text',
-                    text: 'Extract applicant details from this document. Return ONLY valid JSON with keys: firstName, lastName, email, phoneNumber, dateOfBirth, nationality, employmentStatus, jobPosition, companyDetails, currentAddress, monthlyIncome'
-                  },
-                  {
-                    type: 'image_url',
-                    image_url: {
-                      url: `data:${cleanMimeType};base64,${cleanBase64}`
-                    }
-                  }
-                ]
-              }
-            ]
-          })
-        });
-
-        if (response.ok) {
-          const json = await response.json();
-          const content = json.choices?.[0]?.message?.content;
-          if (content) {
-            const match = content.match(/\{[\s\S]*\}/);
-            if (match) {
-              const parsed = JSON.parse(match[0]);
-              return { success: true, data: parsed };
-            }
-          }
-        } else {
-          const detail = await response.text().catch(() => '');
-          this.logger.warn(`OpenRouter AI extraction HTTP ${response.status}: ${detail.slice(0, 300)}`);
-        }
-      } catch (err: any) {
-        this.logger.warn(`OpenRouter AI extraction error: ${err?.message || err}`);
-      }
-    }
-
     if (!geminiKey && !openRouterKey) {
       this.logger.warn('AI extraction skipped: no GEMINI_API_KEY, GOOGLE_API_KEY or OPENROUTER_API_KEY is configured');
       return { success: false, error: 'AI auto-fill is not configured on the server' };
+    }
+
+    if (geminiOutOfCredit || (openRouterOutOfCredit && !geminiKey)) {
+      return { success: false, error: 'Auto-fill is unavailable right now', reason: 'ai_unavailable' };
     }
 
     if (geminiBusy) {
@@ -1503,6 +1595,74 @@ Return strictly a valid JSON object matching this structure (use empty strings f
    * gemini-2.x via :generateContent, so this is tried first. Models are tried in order
    * because individual models intermittently return 503 under high demand.
    */
+  /**
+   * Reads applicant details from a document through OpenRouter. Images go as
+   * image_url parts; PDFs as file parts, which OpenRouter parses for us.
+   * The model can be changed with OPENROUTER_MODEL.
+   */
+  private async extractWithOpenRouter(
+    apiKey: string,
+    base64: string,
+    mimeType: string,
+  ): Promise<{ data: Record<string, string> | null; outOfCredit: boolean }> {
+    const model = process.env.OPENROUTER_MODEL || 'google/gemini-2.5-flash';
+    const dataUrl = `data:${mimeType};base64,${base64}`;
+    const documentPart = mimeType === 'application/pdf'
+      ? { type: 'file', file: { filename: 'document.pdf', file_data: dataUrl } }
+      : { type: 'image_url', image_url: { url: dataUrl } };
+    try {
+      const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${apiKey}`,
+          'X-Title': 'Proptii referencing auto-fill',
+        },
+        body: JSON.stringify({
+          model,
+          response_format: { type: 'json_object' },
+          messages: [
+            {
+              role: 'user',
+              content: [
+                {
+                  type: 'text',
+                  text: 'Extract applicant details from this document (passport, driving licence, ID card, payslip, bank statement, utility bill or employment letter). '
+                    + 'Return ONLY valid JSON with these keys, using empty strings for anything not shown: firstName, lastName, email, phoneNumber, '
+                    + 'dateOfBirth (YYYY-MM-DD), nationality, employmentStatus, jobPosition, companyDetails, currentAddress, monthlyIncome.',
+                },
+                documentPart,
+              ],
+            },
+          ],
+        }),
+      });
+
+      if (!response.ok) {
+        const detail = await response.text().catch(() => '');
+        if (response.status === 402) {
+          this.logger.error('OpenRouter AI extraction refused: the OpenRouter account is out of credit. Top it up to restore referencing auto-fill.');
+          return { data: null, outOfCredit: true };
+        }
+        this.logger.warn(`OpenRouter AI extraction HTTP ${response.status} with model ${model}: ${detail.slice(0, 300)}`);
+        return { data: null, outOfCredit: false };
+      }
+
+      const json = await response.json();
+      const content = json.choices?.[0]?.message?.content;
+      const match = typeof content === 'string' ? content.match(/\{[\s\S]*\}/) : null;
+      if (!match) {
+        this.logger.warn(`OpenRouter AI extraction returned no JSON with model ${model}`);
+        return { data: null, outOfCredit: false };
+      }
+      this.logger.log(`AI Document Extraction succeeded via OpenRouter with model ${model}`);
+      return { data: JSON.parse(match[0]), outOfCredit: false };
+    } catch (err: any) {
+      this.logger.warn(`OpenRouter AI extraction error: ${err?.message || err}`);
+      return { data: null, outOfCredit: false };
+    }
+  }
+
   private async extractWithGeminiInteractions(
     apiKey: string,
     base64: string,

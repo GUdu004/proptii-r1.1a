@@ -1,12 +1,14 @@
 import { Body, Controller, Delete, Get, Param, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth, ApiParam, ApiProperty, ApiQuery } from '@nestjs/swagger';
-import { IsOptional, IsString, MinLength } from 'class-validator';
+import { IsBoolean, IsOptional, IsString, MinLength } from 'class-validator';
 import { FirebaseAuthGuard } from '../guards/firebase-auth.guard';
 import { AdminGuard } from '../guards/admin.guard';
 import { AdminDashboardService } from '../services/admin-dashboard.service';
 import { BackupService } from '../services/backup.service';
 import { GdprPurgeService } from '../services/gdpr-purge.service';
 import { UserProfileService } from '../services/user-profile.service';
+import { StallAlertsService } from '../services/stall-alerts.service';
+import { DesignPartnerRemindersService } from '../services/design-partner-reminders.service';
 
 export class AddAdminNoteDto {
   @ApiProperty({ description: 'Note content' })
@@ -20,6 +22,18 @@ export class AddAdminNoteDto {
   tag?: string;
 }
 
+export class UpdateDesignPartnerDto {
+  @ApiProperty({ required: false, description: 'true to mark as a design partner, false to remove' })
+  @IsOptional()
+  @IsBoolean()
+  designPartner?: boolean;
+
+  @ApiProperty({ required: false, description: 'Whether the partner agreed to feedback reminders' })
+  @IsOptional()
+  @IsBoolean()
+  feedbackReminderConsent?: boolean;
+}
+
 @ApiTags('Admin Dashboard')
 @ApiBearerAuth('bearer')
 @Controller('admin')
@@ -30,6 +44,8 @@ export class AdminDashboardController {
     private readonly backupService: BackupService,
     private readonly gdprPurgeService: GdprPurgeService,
     private readonly userProfileService: UserProfileService,
+    private readonly stallAlerts: StallAlertsService,
+    private readonly partnerReminders: DesignPartnerRemindersService,
   ) {}
 
   @Get('me')
@@ -82,6 +98,37 @@ export class AdminDashboardController {
   signupsByChannel(@Req() req: any, @Query('weeks') weeks?: string) {
     const n = Number.parseInt(weeks || '', 10);
     return this.adminDashboard.signupsByChannel(req.user?.email || 'unknown', Number.isFinite(n) ? n : 12);
+  }
+
+  @Get('design-partners')
+  @ApiOperation({ summary: 'Design partners with consent and feedback reminder status' })
+  @ApiResponse({ status: 200, description: 'One row per design partner' })
+  async designPartners() {
+    return { partners: await this.partnerReminders.listPartners() };
+  }
+
+  @Post('design-partners/:id')
+  @ApiOperation({ summary: 'Mark an account as a design partner and record consent to feedback reminders' })
+  @ApiParam({ name: 'id', description: 'Customer User ID' })
+  @ApiResponse({ status: 201, description: 'Updated' })
+  updateDesignPartner(@Req() req: any, @Param('id') id: string, @Body() body: UpdateDesignPartnerDto) {
+    return this.partnerReminders.updatePartner(id, body, req.user?.email || 'unknown');
+  }
+
+  @Post('ops/feedback-reminders')
+  @ApiOperation({ summary: 'Run design partner reminders now. Dry run by default; pass dryRun=false to send' })
+  @ApiQuery({ name: 'dryRun', required: false, description: 'false to send; anything else only reports' })
+  @ApiResponse({ status: 201, description: 'What was or would be sent, per account ID' })
+  runFeedbackReminders(@Query('dryRun') dryRun?: string) {
+    return this.partnerReminders.run({ dryRun: dryRun !== 'false', force: true });
+  }
+
+  @Post('ops/stall-alerts')
+  @ApiOperation({ summary: 'Run the stall-alert check now. Dry run by default; pass dryRun=false to post to Google Chat' })
+  @ApiQuery({ name: 'dryRun', required: false, description: 'false to post; anything else only reports' })
+  @ApiResponse({ status: 201, description: 'Who is stalled and what was posted (account IDs only)' })
+  runStallAlerts(@Query('dryRun') dryRun?: string) {
+    return this.stallAlerts.run({ dryRun: dryRun !== 'false', force: true });
   }
 
   @Get('alerts')

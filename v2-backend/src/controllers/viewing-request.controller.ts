@@ -26,7 +26,7 @@ export class ViewingRequestController {
     const userId = req.user.uid;
     const email = req.user.email;
     const role = req.user.role;
-    this.logger.log(`[SSE:Viewing] Client connected uid=${userId} email=${email} role=${role}`);
+    this.logger.log(`[SSE:Viewing] Client connected uid=${userId} role=${role}`);
     return this.eventsService.subscribe(userId, email, role);
   }
 
@@ -150,6 +150,16 @@ export class ViewingRequestController {
       this.logger.error(`[updateViewingStatus] uid=${userId} id=${id} FAILED: ${err?.message || err}`);
       throw err;
     }
+  }
+
+  @Post(':id/invite-link')
+  @ApiOperation({ summary: 'Create a link the tenant can open without an account (landlord or agent only)' })
+  @ApiParam({ name: 'id', description: 'Viewing Request ID' })
+  @ApiResponse({ status: 201, description: '{ url, expiresAt }' })
+  async createInviteLink(@Req() req: any, @Param('id') id: string) {
+    const result = await this.viewingRequestService.createInviteLink(id, req.user);
+    this.logger.log(`[createInviteLink] uid=${req.user.uid} id=${id}`);
+    return result;
   }
 
   @Delete(':id')

@@ -542,6 +542,23 @@ class ViewingService {
     }
   }
 
+  /**
+   * Link for the tenant's viewing email. The tenant can confirm, ask to
+   * reschedule or cancel from it without an account. Returns null if the
+   * link could not be made, so callers can fall back to the dashboard link.
+   */
+  async createTenantInviteLink(bookingId: string): Promise<string | null> {
+    if (!bookingId || isTenantDemoViewing(bookingId) || bookingId.startsWith('demo-')) return null;
+    try {
+      const response = await apiService.post(`/viewing-requests/${bookingId}/invite-link`, {});
+      const url = (response?.data as any)?.url;
+      return typeof url === 'string' && url.startsWith('http') ? url : null;
+    } catch (error: any) {
+      console.warn('Could not create the tenant viewing link:', error?.message || error);
+      return null;
+    }
+  }
+
   async getViewingStats(userId: string): Promise<{ success: boolean; stats?: ViewingStats; error?: string }> {
     try {
       const { success, bookings, error } = await this.getUserViewingBookings(userId);

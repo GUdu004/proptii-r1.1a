@@ -41,6 +41,20 @@ import QuickFillBanner from './referencing/ui/QuickFillBanner';
 import { ExtractedData } from '../services/openRouterService';
 import SendReferencingModal from './referencing/SendReferencingModal';
 import { isReferencingStepComplete, getReferencingProgress } from '../utils/referencingProgress';
+import { getResolvedApiBaseUrl } from '../config/apiBaseUrl';
+import {
+  RESIDENTIAL_STATUS_OPTIONS,
+  firstIncompleteInviteStep,
+  hasEmployer,
+  inviteStepMissing,
+} from '../utils/referencingInviteChecks';
+
+export interface ReferencingInviteMeta {
+  landlordName?: string;
+  tenantName?: string;
+  tenantEmail?: string;
+  propertyAddress?: string;
+}
 
 interface ReferencingModalProps {
   isOpen: boolean;
@@ -50,6 +64,15 @@ interface ReferencingModalProps {
   singleSectionOnly?: boolean;
   propertyId?: string;
   applicationId?: string;
+  /**
+   * 'invite': a tenant with no account filling the form from a landlord's
+   * invite link. Nothing is read from or saved to an account; the draft stays
+   * in this browser and the last step submits the application to the landlord.
+   */
+  mode?: 'dashboard' | 'invite';
+  inviteToken?: string;
+  inviteMeta?: ReferencingInviteMeta;
+  onInviteSubmitted?: () => void;
 }
 
 // Form data types for the 5 Referencing Passport steps
@@ -87,6 +110,7 @@ interface ResidentialData {
   propertyAddress: string;
   proofType: string;
   proofDocument: StoredFile | File | null;
+  residentialStatus?: string;
 }
 
 interface FinancialData {
@@ -216,10 +240,21 @@ const ReferencingModal: React.FC<ReferencingModalProps> = ({
   onClose, 
   onSubmissionComplete, 
   initialStep = 1,
-  singleSectionOnly = false
+  singleSectionOnly = false,
+  mode = 'dashboard',
+  inviteToken,
+  inviteMeta,
+  onInviteSubmitted,
 }) => {
-  const { user } = useAuth();
+  const { user: authUser } = useAuth();
+  const isInvite = mode === 'invite';
+  // An invite is filled by whoever holds the link, signed in or not, so the
+  // form never reads or writes the signed-in account in that mode.
+  const user = isInvite ? null : authUser;
+  const inviteDraftKey = isInvite && inviteToken ? `referencing_invite_${inviteToken}_formData` : null;
+  const inviteNameParts = String(inviteMeta?.tenantName || '').trim().split(/\s+/).filter(Boolean);
   const [currentStep, setCurrentStep] = useState(initialStep);
+  const [missingShownFor, setMissingShownFor] = useState<number | null>(null);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [showWarningModal, setShowWarningModal] = useState(false);
   const [isSendModalOpen, setIsSendModalOpen] = useState(false);
@@ -232,9 +267,9 @@ const ReferencingModal: React.FC<ReferencingModalProps> = ({
 
   const [formData, setFormData] = useState<FormData>({
     identity: {
-      firstName: user?.givenName || user?.name?.split(' ')[0] || '',
-      lastName: user?.familyName || user?.name?.split(' ').slice(1).join(' ') || '',
-      email: user?.email || '',
+      firstName: isInvite ? (inviteNameParts[0] || '') : (user?.givenName || user?.name?.split(' ')[0] || ''),
+      lastName: isInvite ? inviteNameParts.slice(1).join(' ') : (user?.familyName || user?.name?.split(' ').slice(1).join(' ') || ''),
+      email: isInvite ? (inviteMeta?.tenantEmail || '') : (user?.email || ''),
       phoneNumber: '',
       dateOfBirth: '',
       dateOfBirthError: undefined,
@@ -262,7 +297,8 @@ const ReferencingModal: React.FC<ReferencingModalProps> = ({
       proofType: '',
       alreadyHavePropertyAddress: '',
       propertyAddress: '',
-      proofDocument: null
+      proofDocument: null,
+      residentialStatus: ''
     },
     financial: {
       monthlyIncome: '',
@@ -293,11 +329,16 @@ const ReferencingModal: React.FC<ReferencingModalProps> = ({
     4: 'partial',
     5: 'partial'
   });
+  const dashboardProgress = getReferencingProgress(formData, stepStatus);
+  // Invite mode counts the four required steps by the same checks as Submit.
+  const inviteDoneCount = [1, 2, 3, 4].filter(step => inviteStepMissing(formData, step).length === 0).length;
   const {
     completed: completedStepCount,
     total: requiredStepCount,
     percent: completionPercent,
-  } = getReferencingProgress(formData, stepStatus);
+  } = isInvite
+    ? { completed: inviteDoneCount, total: 4, percent: Math.round((inviteDoneCount / 4) * 100) }
+    : dashboardProgress;
 
   const [guarantorMode, setGuarantorMode] = useState<'manual' | 'invite'>('manual');
   const [inviteGuarantorName, setInviteGuarantorName] = useState('');
@@ -487,10 +528,11 @@ const ReferencingModal: React.FC<ReferencingModalProps> = ({
         }
       };
 
-      if (user?.id) {
+      const draftKey = inviteDraftKey || (user?.id ? `referencing_${user.id}_formData` : null);
+      if (draftKey) {
         try {
           const sanitized = sanitizeForLocalStorage(updated);
-          localStorage.setItem(`referencing_${user.id}_formData`, JSON.stringify(sanitized));
+          localStorage.setItem(draftKey, JSON.stringify(sanitized));
         } catch (storageErr) {
           console.warn('Could not save referencing form draft to localStorage:', storageErr);
         }
@@ -574,12 +616,15 @@ const ReferencingModal: React.FC<ReferencingModalProps> = ({
   const renderSidebarNavigation = () => {
     return navigationItems.map(({ label, Icon, step }) => {
       const status = stepStatus[step];
-      let dotColor = isReferencingStepComplete(formData, stepStatus, step) ? 'bg-green-500' : 'bg-orange-500';
+      const stepDone = isInvite
+        ? inviteStepMissing(formData, step).length === 0
+        : isReferencingStepComplete(formData, stepStatus, step);
+      let dotColor = stepDone ? 'bg-green-500' : 'bg-orange-500';
 
       return (
         <li
           key={step}
-          onClick={() => setCurrentStep(step)}
+          onClick={() => goToStep(step)}
           className={`flex items-center space-x-3 px-4 py-3 cursor-pointer transition-all ${
             currentStep === step
               ? 'bg-blue-100 text-black font-semibold rounded-lg'
@@ -596,6 +641,17 @@ const ReferencingModal: React.FC<ReferencingModalProps> = ({
       );
     });
   };
+
+  // Invite mode: pick up this link's draft from an earlier visit in this browser.
+  useEffect(() => {
+    if (!inviteDraftKey) return;
+    try {
+      const localData = localStorage.getItem(inviteDraftKey);
+      if (localData) setFormData(prev => mergeLoadedFormData(prev, JSON.parse(localData)));
+    } catch (err) {
+      console.warn('Could not read the referencing draft:', err);
+    }
+  }, [inviteDraftKey]);
 
   // Load stored data on mount
   useEffect(() => {
@@ -687,7 +743,59 @@ const ReferencingModal: React.FC<ReferencingModalProps> = ({
     onClose();
   };
 
+  const currentStepMissing = isInvite ? inviteStepMissing(formData, currentStep) : [];
+
+  const goToStep = (step: number) => {
+    setMissingShownFor(null);
+    setCurrentStep(step);
+  };
+
+  const submitInviteApplication = async () => {
+    const incomplete = firstIncompleteInviteStep(formData);
+    if (incomplete !== null) {
+      goToStep(incomplete);
+      setMissingShownFor(incomplete);
+      const label = navigationItems.find(n => n.step === incomplete)?.label || 'A step';
+      toast.error(`${label} is not finished yet.`);
+      return;
+    }
+    if (!inviteToken) {
+      toast.error('This invite link is missing its code. Please open the link from your email again.');
+      return;
+    }
+    setIsSubmitting(true);
+    try {
+      const res = await fetch(`${getResolvedApiBaseUrl()}/referencing/invite/submit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: inviteToken, formData: sanitizeForLocalStorage(formData) }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json?.success === false) {
+        throw new Error(json?.message || 'Your application could not be sent. Please try again.');
+      }
+      if (inviteDraftKey) {
+        try { localStorage.removeItem(inviteDraftKey); } catch { /* draft is optional */ }
+      }
+      toast.success('Application sent to your landlord.');
+      onInviteSubmitted?.();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Your application could not be sent. Please try again.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   const nextStep = async () => {
+    if (isInvite) {
+      if (currentStepMissing.length > 0) {
+        setMissingShownFor(currentStep);
+        return;
+      }
+      if (currentStep < 5) goToStep(currentStep + 1);
+      else await submitInviteApplication();
+      return;
+    }
     await saveCurrentStep(currentStep);
     if (currentStep < 5) {
       setCurrentStep(prev => prev + 1);
@@ -698,7 +806,7 @@ const ReferencingModal: React.FC<ReferencingModalProps> = ({
 
   const prevStep = () => {
     if (currentStep > 1) {
-      setCurrentStep(prev => prev - 1);
+      goToStep(currentStep - 1);
     }
   };
 
@@ -1002,11 +1110,14 @@ const ReferencingModal: React.FC<ReferencingModalProps> = ({
             )}
           </div>
           <p className="text-xs sm:text-sm text-gray-500 mt-1">
-            Skip this section if you do not require a guarantor, fill details manually, or invite your guarantor to complete their own verification.
+            {isInvite
+              ? 'Skip this section if you do not have a guarantor.'
+              : 'Skip this section if you do not require a guarantor, fill details manually, or invite your guarantor to complete their own verification.'}
           </p>
         </div>
 
-        {/* Segmented Mode Toggle */}
+        {/* Segmented Mode Toggle (inviting a guarantor needs an account) */}
+        {!isInvite && (
         <div className="flex bg-gray-100 p-1 rounded-xl mb-5 border border-gray-200 w-full sm:w-auto self-start">
           <button
             type="button"
@@ -1036,8 +1147,9 @@ const ReferencingModal: React.FC<ReferencingModalProps> = ({
             )}
           </button>
         </div>
+        )}
 
-        {guarantorMode === 'manual' ? (
+        {isInvite || guarantorMode === 'manual' ? (
           <div className="space-y-4">
             <div className="bg-white rounded-xl p-4 sm:p-6 shadow-sm border border-gray-100 grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
@@ -1372,7 +1484,9 @@ const ReferencingModal: React.FC<ReferencingModalProps> = ({
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-semibold text-gray-700 mb-1">Company / Employer Name</label>
+                <label className="block text-xs font-semibold text-gray-700 mb-1">
+                  Company / Employer Name{isInvite && hasEmployer(formData.employment.employmentStatus) ? ' *' : ''}
+                </label>
                 <input
                   type="text"
                   value={formData.employment.companyDetails}
@@ -1463,6 +1577,21 @@ const ReferencingModal: React.FC<ReferencingModalProps> = ({
                   <option value="3+ years">3+ years</option>
                 </select>
               </div>
+              {isInvite && (
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">Your Living Situation *</label>
+                  <select
+                    value={formData.residential.residentialStatus || ''}
+                    onChange={(e) => updateFormData('residential', { residentialStatus: e.target.value })}
+                    className="w-full px-3.5 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#136C9E]"
+                  >
+                    <option value="" disabled>Select one</option>
+                    {RESIDENTIAL_STATUS_OPTIONS.map(option => (
+                      <option key={option} value={option}>{option}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
               <div>
                 <label className="block text-xs font-semibold text-gray-700 mb-1">Reason for Moving</label>
                 <input
@@ -1534,13 +1663,17 @@ const ReferencingModal: React.FC<ReferencingModalProps> = ({
 
   return (
     <>
-      <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 font-sans">
-        <div
-          className="fixed inset-0 bg-black/60 backdrop-blur-sm transition-opacity"
-          onClick={onClose}
-        />
+      <div className={isInvite
+        ? 'w-full flex justify-center font-sans'
+        : 'fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 font-sans'}>
+        {!isInvite && (
+          <div
+            className="fixed inset-0 bg-black/60 backdrop-blur-sm transition-opacity"
+            onClick={onClose}
+          />
+        )}
 
-        {singleSectionOnly ? (
+        {singleSectionOnly && !isInvite ? (
           /* Focused Single-Section Modal (Opened for a specific section) */
           <div className="relative w-full max-w-lg sm:max-w-2xl md:max-w-3xl lg:max-w-4xl mx-auto bg-white rounded-2xl shadow-2xl flex flex-col overflow-hidden max-h-[90vh] z-10 animate-in fade-in zoom-in-95 duration-200">
             {/* Section Header */}
@@ -1601,13 +1734,17 @@ const ReferencingModal: React.FC<ReferencingModalProps> = ({
           </div>
         ) : (
           /* Full Passport Modal with Step Navigation */
-          <div className="relative w-full max-w-sm sm:max-w-md md:max-w-4xl lg:max-w-5xl mx-auto bg-white rounded-2xl shadow-2xl flex overflow-hidden h-[85vh] sm:h-[82vh] md:min-h-[600px] max-h-[92vh] z-10 animate-in fade-in zoom-in-95 duration-200">
+          <div className={`relative w-full mx-auto bg-white rounded-2xl flex overflow-hidden z-10 ${isInvite
+            ? 'max-w-5xl shadow-lg border border-gray-200 h-[calc(100vh-8rem)] min-h-[560px]'
+            : 'max-w-sm sm:max-w-md md:max-w-4xl lg:max-w-5xl shadow-2xl h-[85vh] sm:h-[82vh] md:min-h-[600px] max-h-[92vh] animate-in fade-in zoom-in-95 duration-200'}`}>
             {/* Desktop Sidebar */}
             <div className="w-64 bg-gray-50/80 py-5 px-4 border-r border-gray-200 hidden md:flex flex-col">
               <div className="mb-4 px-2">
                 <h2 className="text-lg font-bold text-orange-600">Referencing Passport</h2>
                 <p className="text-xs text-gray-500 mt-1">
-                  Fill once, update anytime, and share with multiple landlords & agents.
+                  {isInvite
+                    ? `Requested by ${inviteMeta?.landlordName || 'your landlord'}. Your progress is kept on this device until you submit.`
+                    : 'Fill once, update anytime, and share with multiple landlords & agents.'}
                 </p>
               </div>
               <ul className="space-y-1">
@@ -1632,23 +1769,37 @@ const ReferencingModal: React.FC<ReferencingModalProps> = ({
               {/* Top Bar */}
               <div className="flex items-center justify-between px-4 sm:px-6 py-3 border-b border-gray-200 bg-white">
                 <div className="flex items-center space-x-2">
-                  <button onClick={() => setIsMenuOpen(true)} className="md:hidden p-1.5 rounded-lg hover:bg-gray-100">
-                    <Menu size={20} />
-                  </button>
-                  <h2 className="text-sm sm:text-base font-bold text-gray-800">
-                    Tenant Referencing Passport
-                  </h2>
+                  {!isInvite && (
+                    <button onClick={() => setIsMenuOpen(true)} className="md:hidden p-1.5 rounded-lg hover:bg-gray-100">
+                      <Menu size={20} />
+                    </button>
+                  )}
+                  <div className="min-w-0">
+                    <h2 className="text-sm sm:text-base font-bold text-gray-800">
+                      Tenant Referencing Passport
+                    </h2>
+                    {isInvite && (
+                      <p className="text-xs text-gray-500 truncate">
+                        <span className="md:hidden">Step {currentStep} of 5 · {currentNav.label}</span>
+                        {inviteMeta?.propertyAddress && (
+                          <span className="hidden md:inline">For {inviteMeta.propertyAddress}</span>
+                        )}
+                      </p>
+                    )}
+                  </div>
                 </div>
 
-                <div className="flex items-center space-x-2">
-                  <button
-                    onClick={onClose}
-                    className="w-8 h-8 flex items-center justify-center rounded-full bg-gray-100 text-gray-500 hover:bg-gray-200 transition-colors"
-                    aria-label="Close modal"
-                  >
-                    <X size={16} />
-                  </button>
-                </div>
+                {!isInvite && (
+                  <div className="flex items-center space-x-2">
+                    <button
+                      onClick={onClose}
+                      className="w-8 h-8 flex items-center justify-center rounded-full bg-gray-100 text-gray-500 hover:bg-gray-200 transition-colors"
+                      aria-label="Close modal"
+                    >
+                      <X size={16} />
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Content View */}
@@ -1656,10 +1807,17 @@ const ReferencingModal: React.FC<ReferencingModalProps> = ({
                 {renderFormContent()}
               </div>
 
+              {isInvite && missingShownFor === currentStep && currentStepMissing.length > 0 && (
+                <div className="px-4 sm:px-6 py-2 border-t border-amber-200 bg-amber-50 text-xs text-amber-800 flex items-start gap-2" role="alert">
+                  <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-px" />
+                  <span>Still needed: {currentStepMissing.join(', ')}</span>
+                </div>
+              )}
+
               {/* Bottom Footer Actions */}
               <div className="px-4 sm:px-6 py-3 border-t border-gray-200 bg-white flex items-center justify-between">
                 <div>
-                  {(lastSavedSteps[currentStep] || showSaveSuccess) && (
+                  {!isInvite && (lastSavedSteps[currentStep] || showSaveSuccess) && (
                     <div className="flex items-center text-xs text-green-600 font-medium">
                       <CheckCircle className="w-4 h-4 mr-1" />
                       <span>Saved</span>
@@ -1676,13 +1834,15 @@ const ReferencingModal: React.FC<ReferencingModalProps> = ({
                       Previous
                     </button>
                   )}
-                  <button
-                    onClick={handleSaveAndClose}
-                    className="px-4 py-2 text-sm bg-gray-100 border border-gray-200 rounded-xl text-gray-700 hover:bg-gray-200 transition-colors"
-                    disabled={isSaving}
-                  >
-                    {isSaving ? 'Saving...' : 'Save & Close'}
-                  </button>
+                  {!isInvite && (
+                    <button
+                      onClick={handleSaveAndClose}
+                      className="px-4 py-2 text-sm bg-gray-100 border border-gray-200 rounded-xl text-gray-700 hover:bg-gray-200 transition-colors"
+                      disabled={isSaving}
+                    >
+                      {isSaving ? 'Saving...' : 'Save & Close'}
+                    </button>
+                  )}
 
                   {currentStep < 5 ? (
                     <button
@@ -1694,12 +1854,16 @@ const ReferencingModal: React.FC<ReferencingModalProps> = ({
                     </button>
                   ) : (
                     <button
-                      onClick={handleCompleteAndSave}
-                      className="px-5 py-2 text-sm font-semibold bg-[#DC5F12] text-white rounded-xl hover:bg-opacity-95 transition-all shadow-md flex items-center gap-1.5"
+                      onClick={isInvite ? submitInviteApplication : handleCompleteAndSave}
+                      className="px-5 py-2 text-sm font-semibold bg-[#DC5F12] text-white rounded-xl hover:bg-opacity-95 transition-all shadow-md flex items-center gap-1.5 disabled:opacity-60"
                       disabled={isSubmitting}
                     >
-                      <CheckCircle className="w-4 h-4" />
-                      <span>{isSubmitting ? 'Saving...' : 'Save Passport'}</span>
+                      {isInvite ? <Send className="w-4 h-4" /> : <CheckCircle className="w-4 h-4" />}
+                      <span>
+                        {isInvite
+                          ? (isSubmitting ? 'Sending...' : 'Submit Application')
+                          : (isSubmitting ? 'Saving...' : 'Save Passport')}
+                      </span>
                     </button>
                   )}
                 </div>
@@ -1709,7 +1873,8 @@ const ReferencingModal: React.FC<ReferencingModalProps> = ({
         )}
       </div>
 
-      {/* Standalone Send/Share Modal */}
+      {/* Standalone Send/Share Modal (needs an account) */}
+      {!isInvite && (
       <SendReferencingModal
         isOpen={isSendModalOpen}
         onClose={() => setIsSendModalOpen(false)}
@@ -1723,6 +1888,7 @@ const ReferencingModal: React.FC<ReferencingModalProps> = ({
           }
         }}
       />
+      )}
     </>
   );
 };

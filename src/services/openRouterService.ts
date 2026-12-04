@@ -25,8 +25,10 @@ function aiExtractUrl(): string {
     const override = (import.meta.env.VITE_AI_EXTRACT_URL || '').trim();
     if (override === 'remote') return '/referencing/ai-extract';
     if (override) return override;
+    // When the app already talks to a local backend, that backend does the extraction too.
+    const usingRemoteApi = String(import.meta.env.VITE_USE_REMOTE_API || '').trim() === 'true';
     const onLocalhost = typeof window !== 'undefined' && /^(localhost|127\.0\.0\.1)$/.test(window.location.hostname);
-    return import.meta.env.DEV && onLocalhost ? LOCAL_AI_EXTRACT_URL : '/referencing/ai-extract';
+    return import.meta.env.DEV && onLocalhost && usingRemoteApi ? LOCAL_AI_EXTRACT_URL : '/referencing/ai-extract';
 }
 
 /**

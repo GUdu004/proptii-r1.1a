@@ -12,6 +12,7 @@ import { AdminRoute } from './AdminRoute';
 import { downloadXlsx } from './exportExcel';
 import { SignupsByChannelView } from './SignupsByChannelView';
 import OwnershipClaimsView from './OwnershipClaimsView';
+import { DesignPartnersView } from './DesignPartnersView';
 import './adminDashboard.css';
 
 function formatDate(value?: string | null) {
@@ -613,6 +614,7 @@ const ProptiiAdminPage: React.FC = () => {
           <NavLink to={ADMIN_PATH} end className={({ isActive }) => (isActive ? 'active' : '')}>Customers</NavLink>
           <NavLink to={`${ADMIN_PATH}/overview`} className={({ isActive }) => (isActive ? 'active' : '')}>Tier & cohort</NavLink>
           <NavLink to={`${ADMIN_PATH}/signups`} className={({ isActive }) => (isActive ? 'active' : '')}>Sign-ups by channel</NavLink>
+          <NavLink to={`${ADMIN_PATH}/design-partners`} className={({ isActive }) => (isActive ? 'active' : '')}>Design partners</NavLink>
           <NavLink to={`${ADMIN_PATH}/alerts`} className={({ isActive }) => (isActive ? 'active' : '')}>Ops alerts</NavLink>
           <NavLink to={`${ADMIN_PATH}/partners`} className={({ isActive }) => (isActive ? 'active' : '')}>B2B / API</NavLink>
           <NavLink to={`${ADMIN_PATH}/ownership-claims`} className={({ isActive }) => (isActive ? 'active' : '')}>Ownership claims</NavLink>
@@ -628,6 +630,7 @@ const ProptiiAdminPage: React.FC = () => {
           <Route index element={<CustomerList />} />
           <Route path="overview" element={<Overview />} />
           <Route path="signups" element={<SignupsByChannelView />} />
+          <Route path="design-partners" element={<DesignPartnersView />} />
           <Route path="alerts" element={<AlertsView />} />
           <Route path="partners" element={<PartnersView />} />
           <Route path="ownership-claims" element={<OwnershipClaimsView />} />

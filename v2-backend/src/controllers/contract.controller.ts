@@ -64,7 +64,7 @@ export class ContractController {
     const userId = req.user.uid;
     const email = req.user.email;
     const role = req.user.role;
-    this.logger.log(`[SSE:Contracts] Client connected uid=${userId} email=${email}`);
+    this.logger.log(`[SSE:Contracts] Client connected uid=${userId}`);
     return this.eventsService.subscribe(userId, email, role);
   }
 

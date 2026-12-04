@@ -1,6 +1,18 @@
-import { Injectable, NotFoundException, ForbiddenException, InternalServerErrorException, ConflictException } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  ForbiddenException,
+  InternalServerErrorException,
+  ConflictException,
+  BadRequestException,
+  GoneException,
+} from '@nestjs/common';
+import { createHash, randomBytes } from 'crypto';
 import * as admin from 'firebase-admin';
 import { CreateViewingDto } from '../dto/viewing.dto';
+
+/** How long a tenant's viewing link stays usable. */
+const VIEWING_INVITE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 const VIEWING_STATUSES = new Set([
   'requested',
@@ -81,7 +93,8 @@ export class ViewingRequestService {
 
   /** Older rows stored only requestedDate/propertyTitle. Both UIs read property and viewingDetails. */
   private presentViewing(id: string, data: any) {
-    const source = data || {};
+    // Token hashes for tenant links never leave the server.
+    const { inviteTokenHashes: _inviteTokenHashes, ...source } = data || {};
     const storedProperty = source.property && typeof source.property === 'object' ? source.property : null;
     const property = {
       street: storedProperty?.street || source.propertyTitle || 'Property viewing',
@@ -753,5 +766,136 @@ export class ViewingRequestService {
       console.warn('[ViewingRequestService] cancelViewing error:', err?.message || err);
       throw err;
     }
+  }
+
+  // ─── Tenant invite links ──────────────────────────────────────────────────
+  // A landlord or agent asks for a link to put in the viewing email. The tenant
+  // opens it without an account and can confirm, ask to reschedule or cancel.
+  // Only a hash of each token is stored; the raw token lives in the email.
+
+  private static hashInviteToken(token: string): string {
+    return createHash('sha256').update(token).digest('hex');
+  }
+
+  async createInviteLink(id: string, user: any): Promise<{ url: string; expiresAt: string }> {
+    const col = this.collection;
+    if (!col) throw new NotFoundException('Viewing request not found');
+    const docRef = col.doc(id);
+    const doc = await docRef.get();
+    if (!doc.exists || doc.data()?.deleted === true) throw new NotFoundException('Viewing request not found');
+    const data = doc.data() || {};
+    await this.assertCanManage(data, user, id);
+
+    const callerEmail = this.normalizedEmail(user?.email);
+    const callerIsApplicant =
+      (Boolean(data.tenantId) && data.tenantId === user?.uid && data.landlordId !== user?.uid && data.agentId !== user?.uid) ||
+      (Boolean(callerEmail) && callerEmail === this.normalizedEmail(data.viewingDetails?.userDetails?.email));
+    if (callerIsApplicant) {
+      throw new ForbiddenException('Only the landlord or agent can create a tenant link for this viewing');
+    }
+
+    const token = randomBytes(24).toString('hex');
+    const expiresAt = new Date(Date.now() + VIEWING_INVITE_TTL_MS).toISOString();
+    await docRef.update({
+      inviteTokenHashes: admin.firestore.FieldValue.arrayUnion(ViewingRequestService.hashInviteToken(token)),
+      inviteExpiresAt: expiresAt,
+      updatedAt: new Date().toISOString(),
+    });
+    const frontendUrl = (process.env.FRONTEND_URL || 'https://proptii.co').replace(/\/+$/, '');
+    return { url: `${frontendUrl}/viewing-invite?token=${token}`, expiresAt };
+  }
+
+  private async findByInviteToken(token: string) {
+    const col = this.collection;
+    if (!col || typeof token !== 'string' || !/^[a-f0-9]{48}$/.test(token)) {
+      throw new NotFoundException('This viewing link is not valid');
+    }
+    const snap = await col
+      .where('inviteTokenHashes', 'array-contains', ViewingRequestService.hashInviteToken(token))
+      .limit(1)
+      .get();
+    const doc = snap.docs[0];
+    if (!doc || doc.data()?.deleted === true) throw new NotFoundException('This viewing link is not valid');
+    const data = doc.data() || {};
+    if (data.inviteExpiresAt && new Date(data.inviteExpiresAt).getTime() < Date.now()) {
+      throw new GoneException('This viewing link has expired');
+    }
+    return { ref: doc.ref, id: doc.id, data };
+  }
+
+  /** What the tenant sees on the public page. No email addresses or phone numbers. */
+  private publicInviteView(id: string, data: any) {
+    const view = this.presentViewing(id, data);
+    const firstName = String(view.viewingDetails?.userDetails?.fullName || view.tenantName || '').trim().split(/\s+/)[0] || '';
+    return {
+      status: view.status,
+      date: view.viewingDetails?.date || '',
+      time: view.viewingDetails?.time || '',
+      preference: view.viewingDetails?.preference || 'In-Person Viewing',
+      property: {
+        street: view.property.street,
+        town: view.property.town,
+        postcode: view.property.postcode,
+      },
+      hostName: view.property.agent?.name || data.landlordName || '',
+      tenantFirstName: firstName,
+      tenantResponse: data.tenantResponse || null,
+      rescheduleRequest: data.rescheduleRequest || null,
+    };
+  }
+
+  async getByInviteToken(token: string) {
+    const { id, data } = await this.findByInviteToken(token);
+    return this.publicInviteView(id, data);
+  }
+
+  async respondToInvite(
+    token: string,
+    body: { action: 'attending' | 'reschedule' | 'cancel'; proposedDate?: string; proposedTime?: string; message?: string },
+  ) {
+    const { ref, id, data } = await this.findByInviteToken(token);
+    const status = this.canonicalStatus(data.status);
+    if (status === 'cancelled' || status === 'completed') {
+      throw new ConflictException(`This viewing is already ${status}`);
+    }
+
+    const now = new Date().toISOString();
+    const message = typeof body.message === 'string' ? body.message.trim().slice(0, 500) : '';
+    const payload: Record<string, any> = { updatedAt: now, tenantRespondedAt: now };
+
+    if (body.action === 'attending') {
+      payload.tenantResponse = 'attending';
+    } else if (body.action === 'cancel') {
+      payload.tenantResponse = 'cancelled';
+      payload.status = 'cancelled';
+      payload.cancelledAt = now;
+      payload.cancelledBy = 'tenant';
+      if (message) payload.cancelMessage = message;
+    } else if (body.action === 'reschedule') {
+      const date = String(body.proposedDate || '');
+      const time = String(body.proposedTime || '');
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time)) {
+        throw new BadRequestException('Choose a new date and time');
+      }
+      if (new Date(`${date}T${time}:00`).getTime() < Date.now()) {
+        throw new BadRequestException('Choose a date and time in the future');
+      }
+      payload.tenantResponse = 'reschedule_requested';
+      payload.rescheduleRequest = { date, time, message, requestedAt: now };
+    } else {
+      throw new BadRequestException('Unknown action');
+    }
+
+    await ref.update(payload);
+    const updated = { ...data, ...payload };
+    return {
+      viewing: this.publicInviteView(id, updated),
+      notify: {
+        viewingId: id,
+        landlordId: data.landlordId || data.agentId || data.property?.agent?.id || '',
+        managerEmail: this.normalizedEmail(data.agentEmail, data.landlordEmail, data.property?.agent?.email),
+        action: body.action,
+      },
+    };
   }
 }

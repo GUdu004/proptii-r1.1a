@@ -401,8 +401,7 @@ export class ReferencingController {
   @ApiOperation({ summary: 'Submit invite-based referencing application without prior account' })
   @ApiResponse({ status: 200, description: 'Application submitted' })
   async submitInviteApplication(@Body() body: SubmitInviteApplicationDto) {
-    const userId = body.token || `tenant_${Date.now()}`;
-    return await this.referencingService.submitApplication(userId, body.formData);
+    return await this.referencingService.submitInviteApplication(body.token, body.formData);
   }
 
   @Post(['referencing/:userId/submit', 'applications/:userId/submit'])

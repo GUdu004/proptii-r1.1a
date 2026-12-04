@@ -13,6 +13,7 @@ process.env.GRPC_HTTP2_MIN_PING_INTERVAL_WITHOUT_DATA_MS = process.env.GRPC_HTTP
 
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
+import { RedactingLogger } from './utils/redacting-logger';
 import { ValidationPipe } from '@nestjs/common';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 import * as admin from 'firebase-admin';
@@ -150,7 +151,7 @@ async function bootstrap() {
   }
 
   // Disable default body parser so we can set a custom payload limit
-  const app = await NestFactory.create(AppModule, { bodyParser: false });
+  const app = await NestFactory.create(AppModule, { bodyParser: false, logger: new RedactingLogger() });
 
   // Trust reverse proxy (Render / Cloudflare) so client IP is extracted correctly for rate limiting
   const expressApp = app.getHttpAdapter().getInstance();

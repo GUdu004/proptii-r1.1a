@@ -55,6 +55,7 @@ const SPA_ROUTE_DIRS = [
   'claim-referencing',
   'referencing',
   'referencing/invite',
+  'viewing-invite',
   'landlord',
   'landlord-demo',
   'landlord/dashboard',

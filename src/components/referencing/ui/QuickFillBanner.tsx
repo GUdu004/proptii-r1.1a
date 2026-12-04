@@ -56,32 +56,38 @@ const QuickFillBanner: React.FC<QuickFillBannerProps> = ({
                 })
             ]);
 
-            const docUrl = (uploadResult && uploadResult.success && uploadResult.url) 
-                ? uploadResult.url 
-                : URL.createObjectURL(file);
-
-            const attachedDoc: StoredDocument = {
+            const uploaded = Boolean(uploadResult && uploadResult.success && uploadResult.url);
+            const attachedDoc: StoredDocument | undefined = uploaded ? {
                 name: file.name,
                 type: file.type,
                 size: file.size,
                 lastModified: file.lastModified,
-                url: docUrl
-            };
+                url: uploadResult.url
+            } : undefined;
 
-            setLastUploadedName(file.name);
+            if (uploaded) setLastUploadedName(file.name);
 
             const hasExtractedFields = !!extractedData && Object.values(extractedData).some(
                 (value) => typeof value === 'string' ? value.trim() !== '' : value != null
             );
 
-            if (extractedData || attachedDoc.url) {
+            if (!uploaded) {
+                // Never attach a local preview: the landlord could not open it.
+                if (hasExtractedFields) onDataExtracted(extractedData || {});
+                toast.error(
+                    hasExtractedFields
+                        ? 'Details filled in, but the document did not upload. Please upload it again below.'
+                        : 'The document did not upload. Please try again.',
+                    { id: toastId }
+                );
+            } else if (extractedData || attachedDoc) {
                 onDataExtracted(extractedData || {}, attachedDoc);
                 if (hasExtractedFields) {
                     setHasAutoFilled(true);
                     setIsNoticeCollapsed(false);
                     toast.success('Document attached & details auto-filled!', { id: toastId });
                 } else if (extractionError) {
-                    toast.warning(`Document attached, but AI auto-fill failed (${extractionError}). Please fill in the details manually.`, { id: toastId });
+                    toast.warning(`Document attached. ${extractionError}, so please fill in the details yourself.`, { id: toastId });
                 } else {
                     toast.warning('Document attached, but no details could be read from it. Try a clearer image or fill in the details manually.', { id: toastId });
                 }

@@ -64,7 +64,7 @@ export class CommunicationController {
       role  = req.user?.role  || '';
     }
 
-    this.logger.log(`[SSE:Communication] Client connected uid=${uid} email=${email}`);
+    this.logger.log(`[SSE:Communication] Client connected uid=${uid}`);
     return this.eventsService.subscribe(uid, email, role);
   }
 

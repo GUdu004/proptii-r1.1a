@@ -7,6 +7,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { Request, Response } from 'express';
+import { redactUrl } from '../middleware/logging.middleware';
 
 @Catch()
 export class AllExceptionsFilter implements ExceptionFilter {
@@ -57,7 +58,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
         correlationId,
         statusCode: status,
         method: request.method,
-        path: request.url,
+        path: redactUrl(request.url),
         ip: request.ip,
         error: exception?.message || message,
         stack: status >= 500 ? exception?.stack : undefined,

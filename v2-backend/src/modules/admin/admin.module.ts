@@ -15,6 +15,8 @@ import { InsightsService } from '../../services/insights.service';
 import { SheetsService } from '../../services/sheets.service';
 import { BackupService } from '../../services/backup.service';
 import { GdprPurgeService } from '../../services/gdpr-purge.service';
+import { StallAlertsService } from '../../services/stall-alerts.service';
+import { DesignPartnerRemindersService } from '../../services/design-partner-reminders.service';
 import { LeadsModule } from '../../leads/leads.module';
 import { AuthModule } from '../auth/auth.module';
 
@@ -38,6 +40,8 @@ import { AuthModule } from '../auth/auth.module';
     SheetsService,
     BackupService,
     GdprPurgeService,
+    StallAlertsService,
+    DesignPartnerRemindersService,
   ],
   exports: [
     AdminDashboardService,
